@@ -1,60 +1,69 @@
 import pandas as pd
 
-KRITERIA = ["C1", "C2", "C3", "C4", "C5", "C6"]
+# 3 kriteria SAW (semua benefit)
+KRITERIA = ["C1", "C2", "C3"]
 
 NAMA_KRITERIA = {
-    "C1": "TB Paru per 1.000 penduduk",
-    "C2": "Pneumonia per 1.000 penduduk",
-    "C3": "Diare per 1.000 penduduk",
-    "C4": "DBD per 1.000 penduduk",
-    "C5": "Penduduk per sarana kesehatan",
-    "C6": "Penduduk per tenaga kesehatan",
+    "C1": "Indeks beban penyakit",
+    "C2": "Penduduk per tenaga kesehatan",
+    "C3": "Penduduk per sarana kesehatan",
 }
+
 
 def roc(n: int) -> list[float]:
     """Bobot ROC untuk n elemen yang sudah diurutkan dari paling penting."""
     return [sum(1 / i for i in range(k, n + 1)) / n for k in range(1, n + 1)]
 
 
-# Urutan kepentingan (paling penting di depan)
-URUTAN_KELOMPOK = ["Beban penyakit", "Ketersediaan layanan"]
-URUTAN_DALAM_KELOMPOK = {
-    "Beban penyakit": ["C1", "C3", "C4", "C2"],
-    "Ketersediaan layanan": ["C6", "C5"],
+# --- Bobot antar kriteria: ROC (n = 3), urutan C1 > C2 > C3 ---
+URUTAN_KRITERIA = ["C1", "C2", "C3"]
+BOBOT_ROC = dict(zip(URUTAN_KRITERIA, roc(len(URUTAN_KRITERIA))))
+
+# --- Bobot penyakit di dalam indeks beban penyakit: ROC (n = 4) ---
+# Urutan: TB Paru > Diare > DBD > Pneumonia
+PENYAKIT = ["TBC", "Diare", "DBD", "Pneumonia"]
+NAMA_PENYAKIT = {
+    "TBC": "TB Paru",
+    "Diare": "Diare",
+    "DBD": "DBD",
+    "Pneumonia": "Pneumonia",
 }
-
-
-def hitung_bobot_roc_berjenjang(urutan_kelompok, urutan_dalam) -> dict:
-    """Bobot akhir = bobot kelompok x bobot ROC di dalam kelompok."""
-    bobot = {}
-    bobot_kelompok = roc(len(urutan_kelompok))
-    for kelompok, w_kel in zip(urutan_kelompok, bobot_kelompok):
-        kriteria = urutan_dalam[kelompok]
-        for k, w_dalam in zip(kriteria, roc(len(kriteria))):
-            bobot[k] = w_kel * w_dalam
-    return {k: bobot[k] for k in sorted(bobot)}  # urut C1..C6
-
-
-BOBOT_ROC = hitung_bobot_roc_berjenjang(URUTAN_KELOMPOK, URUTAN_DALAM_KELOMPOK)
-
-
-def hitung_matriks_keputusan(df: pd.DataFrame) -> pd.DataFrame:
-    """Data mentah -> nilai kriteria C1..C6 per kecamatan."""
-    d = df.set_index("Kecamatan")
-    m = pd.DataFrame(index=d.index)
-    m["C1"] = d["TBC"] / d["Penduduk"] * 1000
-    m["C2"] = d["Pneumonia"] / d["Penduduk"] * 1000
-    m["C3"] = d["Diare"] / d["Penduduk"] * 1000
-    m["C4"] = d["DBD"] / d["Penduduk"] * 1000
-    m["C5"] = d["Penduduk"] / d["Fasilitas"]
-    m["C6"] = d["Penduduk"] / d["Tenaga"]
-    return m
+BOBOT_PENYAKIT = dict(zip(PENYAKIT, roc(len(PENYAKIT))))
 
 
 def normalisasi(matriks: pd.DataFrame) -> pd.DataFrame:
     """Normalisasi min-max untuk kriteria benefit: r = (x - min) / (max - min)."""
     rentang = (matriks.max() - matriks.min()).replace(0, 1)
     return (matriks - matriks.min()) / rentang
+
+
+def hitung_rasio_penyakit(df: pd.DataFrame) -> pd.DataFrame:
+    """Kasus per 1.000 penduduk untuk tiap penyakit."""
+    d = df.set_index("Kecamatan")
+    return pd.DataFrame({p: d[p] / d["Penduduk"] * 1000 for p in PENYAKIT})
+
+
+def hitung_indeks_penyakit(rasio: pd.DataFrame, bobot_penyakit: dict | None = None):
+    """Rasio penyakit -> normalisasi min-max per penyakit -> jumlah berbobot.
+
+    Mengembalikan (norm_penyakit, indeks).
+    """
+    bobot_penyakit = bobot_penyakit or BOBOT_PENYAKIT
+    norm_penyakit = normalisasi(rasio)
+    indeks = (norm_penyakit * pd.Series(bobot_penyakit)).sum(axis=1).rename("Indeks")
+    return norm_penyakit, indeks
+
+
+def hitung_matriks_keputusan(df: pd.DataFrame, bobot_penyakit: dict | None = None) -> pd.DataFrame:
+    """Data mentah -> nilai kriteria C1..C3 per kecamatan."""
+    d = df.set_index("Kecamatan")
+    rasio = hitung_rasio_penyakit(df)
+    _, indeks = hitung_indeks_penyakit(rasio, bobot_penyakit)
+    m = pd.DataFrame(index=d.index)
+    m["C1"] = indeks
+    m["C2"] = d["Penduduk"] / d["Tenaga"]
+    m["C3"] = d["Penduduk"] / d["Fasilitas"]
+    return m
 
 
 def hitung_terbobot(r: pd.DataFrame, bobot: dict) -> pd.DataFrame:
@@ -70,14 +79,23 @@ def hitung_ranking(terbobot: pd.DataFrame) -> pd.DataFrame:
     return hasil
 
 
-def jalankan_saw(df: pd.DataFrame, bobot: dict | None = None) -> dict:
+def jalankan_saw(
+    df: pd.DataFrame,
+    bobot: dict | None = None,
+    bobot_penyakit: dict | None = None,
+) -> dict:
     """Jalankan seluruh tahapan SAW, kembalikan tiap tahap."""
     bobot = bobot or BOBOT_ROC
-    matriks = hitung_matriks_keputusan(df)
+    rasio = hitung_rasio_penyakit(df)
+    norm_penyakit, indeks = hitung_indeks_penyakit(rasio, bobot_penyakit)
+    matriks = hitung_matriks_keputusan(df, bobot_penyakit)
     r = normalisasi(matriks)
     terbobot = hitung_terbobot(r, bobot)
     ranking = hitung_ranking(terbobot)
     return {
+        "rasio_penyakit": rasio,
+        "norm_penyakit": norm_penyakit,
+        "indeks_penyakit": indeks,
         "matriks": matriks,
         "normalisasi": r,
         "terbobot": terbobot,
